@@ -369,7 +369,20 @@ def fill_with_interpolation_1d(hview):
     new_var = np.where(mask,hview.variance,fvar(inds))
     return new_val, new_var
             
-PDF_MEMBER_RE = re.compile(r"^PDF_(eig|rep)\d+(Up|Down)$")
+PDF_INITIAL_STATES = ("qqbar", "qg", "gg")
+PDF_MEMBER_RE = re.compile(rf"^PDF_(eig|rep)(\d+)(?:_({'|'.join(PDF_INITIAL_STATES)}))?(Up|Down)$")
+
+
+def pdf_nuisances(p, split):
+    """(datacard nuisance, systematic) pairs of the PDF uncertainty of datagroup p: one 'pdf' nuisance, or with split
+    one 'pdf_<state>' per initial state present. Split nuisances need inputs filled with the split PDF members."""
+    if not split:
+        return [("pdf", "PDF_weight")]
+    labels = set(p.stacked.axes["systematic"]) if p.stacked.ndim else set()
+    pairs = [(f"pdf_{state}", f"PDF_{state}") for state in PDF_INITIAL_STATES if f"PDF_{state}Up" in labels]
+    if "PDF_weightUp" in labels and not pairs:
+        raise ValueError(f"{p.name}: PDF nuisances split by initial state need inputs produced with split_pdf")
+    return pairs
 
 
 def with_systematics(h, views):
@@ -401,30 +414,52 @@ def add_missing_pdf_members(h, members):
     return with_systematics(h, {**views, **{label: views["nominal"] for label in missing}})
 
 
-def collapse_pdf_members(h):
-    """Replace the PDF member variations by one PDF_weight Up/Down pair.
+def pdf_uncertainty(kind, nominal, values):
+    """Per-bin PDF uncertainty of the member templates `values` (members first): Hessian eigenvectors
+    sqrt(sum_k (h_k - h_0)^2), replicas their standard deviation."""
+    if kind == "eig":
+        return np.sqrt(np.sum((values - nominal) ** 2, axis=0))
+    return np.std(values, axis=0, ddof=1)
 
-    Hessian eigenvectors: nominal +- sqrt(sum_k (h_k - h_0)^2). Replicas: nominal +- their standard deviation.
-    The bin variance of both is the nominal's.
+
+def collapse_pdf_members(h):
+    """Replace the PDF member variations by PDF_weight Up/Down and, for members split by initial state, also
+    PDF_<state> Up/Down for each state.
+
+    The members of a state vary only that state's events, so the shift of the whole PDF member k is the sum of its
+    states' shifts, and PDF_weight is formed from those sums. The bin variance of every pair is the nominal's.
     """
     views = systematic_views(h)
-    members = [label for label in views if PDF_MEMBER_RE.match(label) and label.endswith("Up")]
+    members = {}
+    for label in views:
+        match = PDF_MEMBER_RE.match(label)
+        if match and match.group(4) == "Up":
+            members[label] = match.groups()[:3]
     if not members:
         return h
-    kinds = {PDF_MEMBER_RE.match(label).group(1) for label in members}
+    kinds = {kind for kind, _, _ in members.values()}
     if len(kinds) > 1:
         raise ValueError(f"PDF members mix Hessian and replica sets: {sorted(kinds)}")
-    nominal = views["nominal"]
-    values = np.stack([views[label]["value"] for label in members])
-    if kinds == {"eig"}:
-        delta = np.sqrt(np.sum((values - nominal["value"]) ** 2, axis=0))
-    else:
-        delta = np.std(values, axis=0, ddof=1)
+    kind = kinds.pop()
+    states = {state for _, _, state in members.values()}
+    if None in states and len(states) > 1:
+        raise ValueError("PDF members mix split and unsplit initial states: the inputs come from different productions")
+    nominal = views["nominal"]["value"]
+    shifts = {}
+    for label, (_, index, state) in members.items():
+        shifts.setdefault(state, {})[int(index)] = views[label]["value"] - nominal
+    indices = sorted(set.union(*(set(by_index) for by_index in shifts.values())))
+    deltas = {"weight": pdf_uncertainty(kind, 0, np.stack([sum(shifts[state][k] for state in shifts) for k in indices]))}
+    if None not in states:
+        for state in PDF_INITIAL_STATES:
+            if state in shifts:
+                deltas[state] = pdf_uncertainty(kind, 0, np.stack([shifts[state][k] for k in indices]))
     kept = {label: view for label, view in views.items() if not PDF_MEMBER_RE.match(label)}
-    for label, sign in (("PDF_weightUp", 1), ("PDF_weightDown", -1)):
-        shifted = nominal.copy()
-        shifted["value"] = nominal["value"] + sign * delta
-        kept[label] = shifted
+    for name, delta in deltas.items():
+        for direction, sign in (("Up", 1), ("Down", -1)):
+            shifted = views["nominal"].copy()
+            shifted["value"] = nominal + sign * delta
+            kept[f"PDF_{name}{direction}"] = shifted
     return with_systematics(h, kept)
 
 
