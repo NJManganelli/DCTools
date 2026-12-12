@@ -10,6 +10,7 @@ import yaml
 import json
 import gzip
 import pickle
+import re
 import traceback
 from copy import deepcopy
 from scipy import interpolate
@@ -368,6 +369,65 @@ def fill_with_interpolation_1d(hview):
     new_var = np.where(mask,hview.variance,fvar(inds))
     return new_val, new_var
             
+PDF_MEMBER_RE = re.compile(r"^PDF_(eig|rep)\d+(Up|Down)$")
+
+
+def with_systematics(h, views):
+    """Copy of h whose 'systematic' axis holds exactly the labels of `views`, each filled with its (flow) view."""
+    axes = list(h.axes)
+    position = h.axes.name.index("systematic")
+    systematic = hist.axis.StrCategory(list(views), growth=True)
+    systematic.__dict__.update(deepcopy(axes[position].__dict__))
+    axes[position] = systematic
+    out = hist.Hist(*axes, storage=h.storage_type())
+    out_view = np.moveaxis(out.view(flow=True), position, 0)
+    for i, view in enumerate(views.values()):
+        out_view[i] = view
+    return out
+
+
+def systematic_views(h):
+    position = h.axes.name.index("systematic")
+    views = np.moveaxis(h.view(flow=True), position, 0)
+    return {label: views[i] for i, label in enumerate(h.axes["systematic"])}
+
+
+def add_missing_pdf_members(h, members):
+    """Give a sample without some PDF member variations its nominal for them, so it adds no spurious shift."""
+    views = systematic_views(h)
+    missing = [label for label in members if label not in views]
+    if not missing:
+        return h
+    return with_systematics(h, {**views, **{label: views["nominal"] for label in missing}})
+
+
+def collapse_pdf_members(h):
+    """Replace the PDF member variations by one PDF_weight Up/Down pair.
+
+    Hessian eigenvectors: nominal +- sqrt(sum_k (h_k - h_0)^2). Replicas: nominal +- their standard deviation.
+    The bin variance of both is the nominal's.
+    """
+    views = systematic_views(h)
+    members = [label for label in views if PDF_MEMBER_RE.match(label) and label.endswith("Up")]
+    if not members:
+        return h
+    kinds = {PDF_MEMBER_RE.match(label).group(1) for label in members}
+    if len(kinds) > 1:
+        raise ValueError(f"PDF members mix Hessian and replica sets: {sorted(kinds)}")
+    nominal = views["nominal"]
+    values = np.stack([views[label]["value"] for label in members])
+    if kinds == {"eig"}:
+        delta = np.sqrt(np.sum((values - nominal["value"]) ** 2, axis=0))
+    else:
+        delta = np.std(values, axis=0, ddof=1)
+    kept = {label: view for label, view in views.items() if not PDF_MEMBER_RE.match(label)}
+    for label, sign in (("PDF_weightUp", 1), ("PDF_weightDown", -1)):
+        shifted = nominal.copy()
+        shifted["value"] = nominal["value"] + sign * delta
+        kept[label] = shifted
+    return with_systematics(h, kept)
+
+
 class datagroup:
     def __init__(self, histograms, observable:str="MT", name:str="DY",
                  channel:str="catSR_VBS", ptype:str="background", 
@@ -431,6 +491,7 @@ class datagroup:
             self.histograms = self.remap_class.histograms(self)
 
 
+        scaled = []
         for proc, _hist in self.histograms.items():
             # auto-rename observable
             if self.observable not in _hist['hist'].axes.name:
@@ -459,10 +520,18 @@ class datagroup:
                 )
                 bh_hist = bh_hist * _scale
             
+            scaled.append(bh_hist)
+
+        members = list(dict.fromkeys(label for bh_hist in scaled for label in bh_hist.axes["systematic"]
+                                     if PDF_MEMBER_RE.match(label)))
+        for bh_hist in scaled:
+            bh_hist = add_missing_pdf_members(bh_hist, members)
             if self.stacked.ndim:
                 self.stacked += bh_hist
             else:
                 self.stacked = bh_hist
+        if self.stacked.ndim:
+            self.stacked = collapse_pdf_members(self.stacked)
             
     def merge_categories(self):
         pass
