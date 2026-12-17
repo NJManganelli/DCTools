@@ -411,6 +411,9 @@ def main():
     parser.add_argument("--boson", type=str, default="W", choices=list(BOSON_OBS),
                         help="(polarization mode) which boson helicity to fit: W, Wp, Wm, Z, "
                              "Z_WpZ (Z in W+Z) or Z_WmZ (Z in W-Z)")
+    parser.add_argument("--split-pdf", action="store_true",
+                        help="one PDF nuisance per initial state (pdf_qqbar, pdf_qg, pdf_gg) instead of one pdf nuisance; "
+                             "needs inputs produced with split_pdf")
 
     options = parser.parse_args()
     config = dctools.read_config(options.input)
@@ -644,15 +647,16 @@ def main():
         "UES":           f"CMS_UES_{era}",
         "UEPS_FSR":      "PS_FSR",
         "UEPS_ISR":      "PS_ISR",
-        "PDF_weight":    "pdf",      # might have to be anticorrelated for W+Z and W-Z
         "aS_weight":     "alphaS",
     }
     # Variations handled outside the plain rename:
     #   QCDScale0w/1w/2w -> collapsed into one QCD-scale nuisance per process
+    #   PDF_weight, PDF_<initial state> -> pdf, or pdf_<initial state> with --split-pdf; the other form is dropped
     #   JES              -> dropped: the total JES, already covered by the split JES sources
     #   kEW              -> ewk_corr_WZ / ewk_corr_ZZ for the WZ / ZZ MC, dropped otherwise
     #                       (the EWK correction does not apply to the data-driven DY)
     QCD_BASES = ("QCDScale0w", "QCDScale1w", "QCDScale2w")
+    PDF_BASES = {"PDF_weight"} | {f"PDF_{state}" for state in dctools.PDF_INITIAL_STATES}
     DROPPED_BASES = {"JES"}
 
     def qcd_scale_name(p):
@@ -688,6 +692,7 @@ def main():
             add_lumi_uncertainties(card, p, config, options.era)
 
         present = set(_shape_nuisance_bases(p))
+        pdf_names = {systematic: nuisance for nuisance, systematic in dctools.pdf_nuisances(p, options.split_pdf)}
         added, dropped = [], []
         for base in sorted(present):
             if base in QCD_BASES:
@@ -695,7 +700,12 @@ def main():
             if base in DROPPED_BASES:
                 dropped.append(base)
                 continue
-            if base == "kEW":
+            if base in PDF_BASES:
+                if base not in pdf_names:
+                    dropped.append(base)
+                    continue
+                nuis = pdf_names[base]
+            elif base == "kEW":
                 nuis = ewk_name(p)
                 if nuis is None:
                     dropped.append(base)

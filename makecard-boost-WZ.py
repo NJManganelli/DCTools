@@ -315,6 +315,9 @@ def main():
               "'off': disable splitting and use the inclusive signal process.")
     )
     parser.add_argument("-rrt", "--remap_replacement_types", nargs='*', type=str, default=[])
+    parser.add_argument("--split-pdf", action="store_true",
+                        help="one PDF nuisance per initial state (pdf_qqbar, pdf_qg, pdf_gg) instead of one pdf nuisance; "
+                             "needs inputs produced with split_pdf")
 
     options = parser.parse_args()
     config = dctools.read_config(options.input)
@@ -624,8 +627,8 @@ def main():
             #     card.add_qcd_scales(p.name, f"CMS_QCDScale1{p.name}", [p.get("QCDScale1w")])
             #     card.add_qcd_scales(p.name, f"CMS_QCDScale2{p.name}", [p.get("QCDScale2w")])
 
-            # PDF uncertaintites / not working for the moment
-            card.add_shape_nuisance(p.name, "pdf"   , p.get("PDF_weight"), symmetrise=False)
+            for nuisance, systematic in dctools.pdf_nuisances(p, options.split_pdf):
+                card.add_shape_nuisance(p.name, nuisance, p.get(systematic), symmetrise=False)
             card.add_shape_nuisance(p.name, "alphaS", p.get("aS_weight" ), symmetrise=False)
 
             # Electroweak Corrections uncertainties
